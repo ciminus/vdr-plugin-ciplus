@@ -134,7 +134,12 @@ unsigned int cCiPlusCredentials::getCredentialElementBuffer(uint8_t* dest, unsig
     return e->size;
 }
 
-unsigned int cCiPlusCredentials::getCredentialElementReq(uint8_t* dest, unsigned int datatype_id) {
+unsigned int cCiPlusCredentials::getCredentialElementReq(uint8_t* dest, unsigned int destlen, unsigned int datatype_id) {
+    unsigned int need = getCredentialElementBuffer(NULL, datatype_id);
+    if (need > 0xFFFF || destlen < 3 + need) {
+        dbgprotocol("cCiPlusCredentials::getCredentialElementReq() => Element too big (datatype id = %u, size = %u)\n", datatype_id, need);
+        return 0;
+    }
     unsigned int len = getCredentialElementBuffer(&dest[3], datatype_id);
     if(len == 0) {
         dbgprotocol("cCiPlusCredentials::getCredentialElementReq() => Cannot get element (datatype id = %u)\n", datatype_id);
@@ -184,11 +189,14 @@ bool cCiPlusCredentials::setCredentialElement(unsigned int datatype_id, const ui
         dbgprotocol("cCiPlusCredentials::setCredentialElement() => Size %u of datatype (datatype id = %u) doesn't match\n", size, datatype_id);
         return false;
     }
-    if(e->data) {
-        free(e->data);
+    uint8_t *newData = (uint8_t *)malloc(size);
+    if (!newData) {
+        dbgprotocol("cCiPlusCredentials::setCredentialElement() => Out of memory (datatype id = %u)\n", datatype_id);
+        return false;
     }
-    e->data = (uint8_t *)malloc(size);
-    memcpy(e->data, data, size);
+    memcpy(newData, data, size);
+    free(e->data);
+    e->data = newData;
     e->size = size;
     e->valid = true;
     return true;
@@ -209,13 +217,17 @@ bool cCiPlusCredentials::setCredentialElement(unsigned int datatype_id, X509* ce
         char hostid[20];
         uint8_t bin_hostid[8];
         subject = X509_get_subject_name(cert);
-        X509_NAME_get_text_by_NID(subject, nid_cn, hostid, sizeof(hostid));
-        if (strlen(hostid) != 16) {
+        if (X509_NAME_get_text_by_NID(subject, nid_cn, hostid, sizeof(hostid)) != 16) {
 		dbgprotocol("cCiPlusCredentials::setCredentialElement() => Malformed hostid\n");
 		return false;
 	}
         for(size_t i=0; i<16; i+=2) {
-            sscanf(hostid + i, "%02x", (uint32_t*) &bin_hostid[i/2]);
+            unsigned int val;
+            if (sscanf(hostid + i, "%2x", &val) != 1) {
+                dbgprotocol("cCiPlusCredentials::setCredentialElement() => Malformed hostid\n");
+                return false;
+            }
+            bin_hostid[i/2] = (uint8_t)val;
         }
         return setCredentialElement(datatype_id, bin_hostid, sizeof(bin_hostid));
     }
@@ -242,14 +254,13 @@ bool cCiPlusCredentials::validateCertificate(X509* cert) {
 bool cCiPlusCredentials::importCiCertificates() {
     X509 *brandCert;
     X509 *devCert;
-    uint8_t buf[2048];
-    uint8_t buf2[2048];
-    const unsigned char *bufptr = buf;
-    const unsigned char *buf2ptr = buf2;
+    const unsigned char *bufptr;
+    const unsigned char *buf2ptr;
     unsigned int len;
     
-    len = getCredentialElementBuffer(buf, DT_CICAM_BRANDCERT);
-    brandCert = d2i_X509(NULL, &bufptr, len);
+    bufptr = getCredentialElementPtr(DT_CICAM_BRANDCERT);
+    len = getCredentialElementBuffer(NULL, DT_CICAM_BRANDCERT);
+    brandCert = bufptr ? d2i_X509(NULL, &bufptr, len) : NULL;
     if(!brandCert) {
         dbgprotocol("cCiPlusCredentials::importCiCertificates() => Cannot read BrandCert\n");
         cert_ctx.ci_cust_cert = NULL;
@@ -266,8 +277,9 @@ bool cCiPlusCredentials::importCiCertificates() {
         }
     }
     
-    len = getCredentialElementBuffer(buf2, DT_CICAM_DEVCERT);
-    devCert = d2i_X509(NULL, &buf2ptr, len);
+    buf2ptr = getCredentialElementPtr(DT_CICAM_DEVCERT);
+    len = getCredentialElementBuffer(NULL, DT_CICAM_DEVCERT);
+    devCert = buf2ptr ? d2i_X509(NULL, &buf2ptr, len) : NULL;
     if(!devCert) {
         dbgprotocol("cCiPlusCredentials::importCiCertificates() => Cannot read DevCert\n");
         cert_ctx.ci_device_cert = NULL;
@@ -454,6 +466,12 @@ void cCiPlusCredentials::checkNewKey() {
     
     kp = getCredentialElementPtr(DT_KP);
     getCredentialElementBuffer(&reg, DT_KEY_REGISTER);
+    if (reg != REG_EVEN && reg != REG_ODD) {
+        esyslog("ciplus: invalid key register %u from CAM ignored", reg);
+        invalidateCredentialElement(DT_KP);
+        invalidateCredentialElement(DT_KEY_REGISTER);
+        return;
+    }
     
     ciplusPrivate->CalcKeyMaterial(kp, km);
     memcpy(key_register[reg].Cak, km, 16);
@@ -510,6 +528,7 @@ int cCiPlusCredentials::handleReqData(unsigned int datatype_id) {
 	case DT_AKH: {
             uint8_t akh[32], host_id[8];
             memset(akh, 0, sizeof(akh));
+            memset(host_id, 0, sizeof(host_id));
             if (akh_index != 5) {
                 if (!get_authdata(host_id, dhsk, akh, akh_index++))
                     akh_index = 5;
@@ -529,9 +548,8 @@ int cCiPlusCredentials::handleReqData(unsigned int datatype_id) {
 cCiPlusCredentials::cCiPlusCredentials(uint32_t resourceId, const char *CamName, int CamSlot, cCiPlusPrivate *ciplusPrivate, struct TsDecryptionKeyData * key_register)
 : ciplusPrivate(ciplusPrivate), key_register(key_register) {
     uint8_t buf[32], host_id[8];
-    for(unsigned int i=0; i<MAX_CREDENTIAL_ELEMENTS; i++) {
-        credentials[i].data = NULL;
-    }
+    memset(credentials, 0, sizeof(credentials));
+    memset(host_id, 0, sizeof(host_id));
     
     initAuthFilename(CamName, CamSlot);
     
@@ -590,6 +608,10 @@ void cCiPlusCredentials::initPrivateData() {
 }
 
 void cCiPlusCredentials::initAuthFilename(const char* CamName, int CamSlot) {
+    if(!cacheDir) {
+        snprintf(authfile, PATH_MAX, "/tmp/slot%02d.auth", CamSlot);
+        return;
+    }
     if(CamName && (strlen(cacheDir)  < (PATH_MAX - 22))) {
         uint32_t crc = crc32(0, (const Bytef *)CamName, strlen(CamName));
         snprintf(authfile, PATH_MAX, "%s/%08X.auth", cacheDir, crc);
@@ -618,9 +640,9 @@ int cCiPlusCredentials::GetDataLoop(const uint8_t *data, unsigned int datalen, u
         if (pos + dt_len > datalen)
                 return 0;
 
-        setCredentialElement(dt_id, &data[pos], dt_len);
-
-        handleGetData(dt_id);
+        /* only act on elements that were actually stored */
+        if (setCredentialElement(dt_id, &data[pos], dt_len))
+            handleGetData(dt_id);
 
         pos += dt_len;
     }
@@ -628,7 +650,7 @@ int cCiPlusCredentials::GetDataLoop(const uint8_t *data, unsigned int datalen, u
     return pos;
 }
 
-int cCiPlusCredentials::ReqDataLoop(uint8_t *dest, const unsigned char* data, unsigned int datalen, unsigned int items) {
+int cCiPlusCredentials::ReqDataLoop(uint8_t *dest, unsigned int destlen, const unsigned char* data, unsigned int datalen, unsigned int items) {
     int dt_id;
     unsigned int i;
     int pos = 0;
@@ -640,7 +662,7 @@ int cCiPlusCredentials::ReqDataLoop(uint8_t *dest, const unsigned char* data, un
     for (i = 0; i < items; i++) {
         dt_id = *data++;
         handleReqData(dt_id);    /* check if there is any action needed before we answer */
-        len = getCredentialElementReq(dest, dt_id);
+        len = getCredentialElementReq(dest, destlen - pos, dt_id);
         if (len == 0) {
             dbgprotocol("cCiPlusCredentials::ReqDataLoop() -> Cannot get element %d\n", dt_id);
             return -1;

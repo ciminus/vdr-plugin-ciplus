@@ -116,7 +116,7 @@ private:
     // CredentialElement functions
     struct credential_element *getCredentialElement(unsigned int datatype_id);
     unsigned int getCredentialElementBuffer(uint8_t *dest, unsigned int datatype_id);
-    unsigned int getCredentialElementReq(uint8_t *dest, unsigned int datatype_id);
+    unsigned int getCredentialElementReq(uint8_t *dest, unsigned int destlen, unsigned int datatype_id);
     uint8_t *getCredentialElementPtr(unsigned int datatype_id); 
     void invalidateCredentialElement(unsigned int datatype_id);    
     bool setCredentialElement(unsigned int datatype_id, const uint8_t *data, uint32_t size);
@@ -151,7 +151,7 @@ public:
     virtual ~cCiPlusCredentials();
     
     int GetDataLoop(const uint8_t *data, unsigned int datalen, unsigned int items);
-    int ReqDataLoop(uint8_t *dest, const unsigned char *data, unsigned int datalen, unsigned int items);
+    int ReqDataLoop(uint8_t *dest, unsigned int destlen, const unsigned char *data, unsigned int datalen, unsigned int items);
     
     void SAC_Crypt(uint8_t *dst, const uint8_t *src, unsigned int len, int encrypt);
     bool SAC_Check_Auth(const uint8_t *data, unsigned int len);

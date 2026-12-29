@@ -4,11 +4,15 @@
 #include <stdint.h>
 #include <string.h>
 #include <fcntl.h>
+#include <vector>
 #include <vdr/remux.h>
 #include <vdr/tools.h>
 #include "cCiContentControl.h"
 #include "ciplustools.h"
 #include <openssl/aes.h>
+
+// Room cc_sac_send() needs behind the data: up to 15 bytes padding and 16 bytes MAC
+#define SAC_TRAILER_MAX (15 + 16)
 
 void cCiContentControl::cc_open_cnf() {
     const uint8_t data = 0x01;
@@ -37,7 +41,7 @@ void cCiContentControl::cc_data_cnf(int Length, const uint8_t* Data) {
     dest[0] = id_bitmask;
     dest[1] = dt_nr;
     
-    answ_len = credentials.ReqDataLoop(&dest[2], &Data[rp], Length - rp, dt_nr);
+    answ_len = credentials.ReqDataLoop(&dest[2], sizeof(dest) - 2, &Data[rp], Length - rp, dt_nr);
     if (answ_len <= 0) {
         dbgprotocol("cCiContentControl::cc_data_cnf() -> Cannot request data\n");
         return;
@@ -54,19 +58,22 @@ void cCiContentControl::cc_sync_cnf() {
 
 void cCiContentControl::cc_sac_data_cnf(int Length, const uint8_t* Data) {
     uint8_t dest[2048];
-    uint8_t tmp[Length];
     int id_bitmask, dt_nr;
     unsigned int serial;
     int answ_len;
     int pos = 0;
     unsigned int rp = 0;
 
-    if (Length < 10)
+    /* 8 byte header, at least one encrypted block plus 16 byte MAC, full AES blocks only */
+    if (Length < 8 + 16 + 16 || (Length - 8) % 16 != 0) {
+        dbgprotocol("cCiContentControl::cc_sac_data_cnf() -> Invalid message length %d\n", Length);
         return;
+    }
     
-    memcpy(tmp, Data, 8);
+    std::vector<uint8_t> tmp(Length);
+    memcpy(&tmp[0], Data, 8);
     credentials.SAC_Crypt(&tmp[8], &Data[8], Length - 8, AES_DECRYPT);
-    Data = tmp;
+    Data = &tmp[0];
     
     if(!credentials.SAC_Check_Auth(Data, Length)) {
         dbgprotocol("cCiContentControl::cc_sac_data_cnf() -> Check_auth of message failed\n");
@@ -88,7 +95,7 @@ void cCiContentControl::cc_sac_data_cnf(int Length, const uint8_t* Data) {
     dest[pos++] = id_bitmask;
     dest[pos++] = dt_nr;
     
-    answ_len = credentials.ReqDataLoop(&dest[pos], &Data[rp], Length - rp, dt_nr);
+    answ_len = credentials.ReqDataLoop(&dest[pos], sizeof(dest) - pos - SAC_TRAILER_MAX, &Data[rp], Length - rp, dt_nr);
     if (answ_len <= 0) {
         dbgprotocol("cCiContentControl::cc_sac_data_cnf() -> Cannot req data\n");
         return;
@@ -96,13 +103,16 @@ void cCiContentControl::cc_sac_data_cnf(int Length, const uint8_t* Data) {
     
     pos += answ_len;
     
-    cc_sac_send(AOT_CC_SAC_DATA_CNF, dest, pos);
+    cc_sac_send(AOT_CC_SAC_DATA_CNF, dest, pos, sizeof(dest));
 }
 
 void cCiContentControl::cc_sac_sync_cnf(int Length, const uint8_t* Data) {
     uint8_t dest[64];
     unsigned int serial;
     int pos = 0;
+
+    if (Length < 4)
+        return;
 
     serial = UINT32(Data, 4);
 
@@ -112,11 +122,11 @@ void cCiContentControl::cc_sac_sync_cnf(int Length, const uint8_t* Data) {
     /* status OK */
     dest[pos++] = 0;
 
-    cc_sac_send(AOT_CC_SAC_SYNC_CNF, dest, pos);
+    cc_sac_send(AOT_CC_SAC_SYNC_CNF, dest, pos, sizeof(dest));
 }
 
-bool cCiContentControl::cc_sac_send(int tag, uint8_t* data, unsigned int pos) {
-    if (pos < 8)
+bool cCiContentControl::cc_sac_send(int tag, uint8_t* data, unsigned int pos, unsigned int size) {
+    if (pos < 8 || pos + SAC_TRAILER_MAX > size)
         return false;
     pos += add_padding(&data[pos], pos - 8, 16);
     BYTE16(&data[6], pos - 8);      /* len in header */

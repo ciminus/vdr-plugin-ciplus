@@ -44,7 +44,7 @@ private:
     void cc_sac_data_cnf(int Length, const uint8_t* Data);
     void cc_sac_sync_cnf(int Length, const uint8_t* Data);
     
-    bool cc_sac_send(int tag, uint8_t *data, unsigned int pos);
+    bool cc_sac_send(int tag, uint8_t *data, unsigned int pos, unsigned int size);
     
 public:
   cCiContentControl(uint16_t SessionId, uint32_t resourceId, cCiTransportConnection *Tc, cCiPlusPrivate *ciplusPrivate);
